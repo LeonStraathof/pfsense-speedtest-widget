@@ -96,8 +96,9 @@ function export_speedtest_telemetry($json_str) {
 	$prom .= "# TYPE pfsense_speedtest_last_run_timestamp_seconds gauge\n";
 	$prom .= "pfsense_speedtest_last_run_timestamp_seconds{" . $labels . "} " . $ts . "\n";
 
-	$tmp_file = $prom_dir . "/speedtest.prom.tmp";
-	$dst_file = $prom_dir . "/speedtest.prom";
+		$tmp_file = $prom_dir . "/speedtest_" . $proto . ".prom.tmp";
+	$dst_file = $prom_dir . "/speedtest_" . $proto . ".prom";
+
 	if (@file_put_contents($tmp_file, $prom) !== false) {
 		@chmod($tmp_file, 0644);
 		@rename($tmp_file, $dst_file);
