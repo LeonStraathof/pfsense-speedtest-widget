@@ -5,10 +5,11 @@
  *
  * Copyright (c) 2020 Alon Noy
  * Copyright (c) 2024 Leon Straathof (modified for official Ookla speedtest CLI)
- * Copyright (c) 2026 Community Contributors (Ookla 1.3.0+, IPv4/IPv6 selector, Full CLI metrics, Prometheus & Syslog/Loki export)
+ * Copyright (c) 2026 Community Contributors (Ookla 1.3.0+, IPv4/IPv6 selector & capability tags, CLI cron mode, Telemetry)
  *
  * Licensed under the GPL, Version 3.0
  */
+
 if (php_sapi_name() === 'cli') {
 	require_once("config.inc");
 	require_once("util.inc");
@@ -24,21 +25,29 @@ if (php_sapi_name() === 'cli') {
 }
 
 function get_wan_bind_flag($ipver) {
-	if ($ipver !== 'ipv4' && $ipver !== 'ipv6') {
-		return "";
-	}
 	if ($ipver === 'ipv4') {
 		$ip = get_interface_ip("wan");
-		if (!empty($ip) && is_ipaddrv4($ip)) {
-			return " --ip=" . escapeshellarg($ip);
-		}
-	} elseif ($ipver === 'ipv6') {
-		$ip = get_interface_ipv6("wan");
-		if (!empty($ip) && is_ipaddrv6($ip)) {
-			return " --ip=" . escapeshellarg($ip);
-		}
+		return (!empty($ip) && is_ipaddrv4($ip)) ? " --ip=" . escapeshellarg($ip) : "";
 	}
-	return false;
+	// For 'auto' and 'ipv6', let FreeBSD choose the source address automatically
+	return "";
+}
+
+
+function get_host_ip_support($host) {
+	if (empty($host)) {
+		return array('v4' => true, 'v6' => false, 'tag' => 'v4');
+	}
+	$has_v4 = !empty(@dns_get_record($host, DNS_A));
+	$has_v6 = !empty(@dns_get_record($host, DNS_AAAA));
+	if ($has_v4 && $has_v6) {
+		$tag = 'v4/v6';
+	} elseif ($has_v6) {
+		$tag = 'v6';
+	} else {
+		$tag = 'v4';
+	}
+	return array('v4' => $has_v4, 'v6' => $has_v6, 'tag' => $tag);
 }
 
 function export_speedtest_telemetry($json_str) {
@@ -120,47 +129,70 @@ if (isset($_REQUEST['serverid']) && is_numeric($_REQUEST['serverid'])) {
 		exit;
 	}
 
-	if ($server_id === 0 && $exclude_id === 0) {
-		$results = shell_exec("timeout 45 speedtest -f json --selection-details --accept-license --accept-gdpr" . $ip_flag . " 2>/dev/null");
-	} else {
-		$serverlist = shell_exec("timeout 20 speedtest -f json --servers --accept-license --accept-gdpr" . $ip_flag . " 2>/dev/null");
-		$serverlistobj = json_decode($serverlist, true);
+	$serverlist = shell_exec("timeout 20 speedtest -f json --servers --accept-license --accept-gdpr 2>/dev/null");
+	$serverlistobj = json_decode($serverlist, true);
 
-		// If server_id == 0 and exclude_id > 0, pick first server from list not matching exclude_id
-		if ($server_id === 0 && $exclude_id > 0 && isset($serverlistobj['servers']) && is_array($serverlistobj['servers'])) {
-			foreach ($serverlistobj['servers'] as $srv) {
-				if (isset($srv['id']) && (int)$srv['id'] !== $exclude_id) {
-					$server_id = (int)$srv['id'];
-					break;
-				}
+	if ($server_id === 0 && isset($serverlistobj['servers']) && is_array($serverlistobj['servers'])) {
+		foreach ($serverlistobj['servers'] as $srv) {
+			if (!isset($srv['id'])) {
+				continue;
 			}
-		}
-
-		$results = shell_exec("timeout 45 speedtest -f json --server-id=" . $server_id . " --selection-details --accept-license --accept-gdpr" . $ip_flag . " 2>/dev/null");
-		$resultsobj = json_decode($results, true);
-
-		if (is_array($resultsobj) && isset($serverlistobj['servers']) && is_array($serverlistobj['servers'])) {
-			$ping_cmd = ($ipver === 'ipv6') ? "ping6 -c 1 -W 1 " : (($ipver === 'ipv4') ? "ping -4 -c 1 -W 1 " : "ping -c 1 -W 1 ");
-			foreach ($serverlistobj['servers'] as &$server) {
-				$safe_host = escapeshellarg($server['host']);
-				$latency = shell_exec($ping_cmd . $safe_host . " 2>&1 | awk -F'/' 'END{ print (/^round-trip/? $5:\"99999\") }'");
-				$server = (object) array('latency' => (float)$latency, "server" => $server);
+			if ($exclude_id > 0 && (int)$srv['id'] === $exclude_id) {
+				continue;
 			}
-			$resultsobj['serverSelection']['servers'] = $serverlistobj['servers'];
-			$results = json_encode($resultsobj);
+			$cap = get_host_ip_support(isset($srv['host']) ? $srv['host'] : '');
+			if ($ipver === 'ipv6' && !$cap['v6']) {
+				continue;
+			}
+			if ($ipver === 'ipv4' && !$cap['v4']) {
+				continue;
+			}
+			$server_id = (int)$srv['id'];
+			break;
 		}
 	}
 
-	if (($results !== null) && (json_decode($results) !== null)) {
+
+	if ($server_id === 0) {
+		$results = shell_exec("timeout 45 speedtest -f json --selection-details --accept-license --accept-gdpr" . $ip_flag . " 2>/dev/null");
+	} else {
+		$results = shell_exec("timeout 45 speedtest -f json --server-id=" . $server_id . " --selection-details --accept-license --accept-gdpr" . $ip_flag . " 2>/dev/null");
+	}
+
+	$resultsobj = json_decode($results, true);
+
+	if (is_array($resultsobj)) {
+		if (isset($resultsobj['server']['host'])) {
+			$cap_main = get_host_ip_support($resultsobj['server']['host']);
+			$resultsobj['server']['ip_support'] = $cap_main['tag'];
+		}
+
+		if (isset($serverlistobj['servers']) && is_array($serverlistobj['servers'])) {
+			$ping_cmd = ($ipver === 'ipv6') ? "ping6 -c 1 -W 1 " : (($ipver === 'ipv4') ? "ping -4 -c 1 -W 1 " : "ping -c 1 -W 1 ");
+			foreach ($serverlistobj['servers'] as &$server) {
+				$cap = get_host_ip_support(isset($server['host']) ? $server['host'] : '');
+				$server['ip_support'] = $cap['tag'];
+				if (($ipver === 'ipv6' && !$cap['v6']) || ($ipver === 'ipv4' && !$cap['v4'])) {
+					$latency = "99998"; // Unsupported protocol
+				} else {
+					$safe_host = escapeshellarg($server['host']);
+					$latency = shell_exec($ping_cmd . $safe_host . " 2>&1 | awk -F'/' 'END{ print (/^round-trip/? $5:\"99999\") }'");
+				}
+				$server = (object) array('latency' => (float)$latency, "server" => $server);
+			}
+			$resultsobj['serverSelection']['servers'] = $serverlistobj['servers'];
+		}
+
+		$results = json_encode($resultsobj);
 		$config['widgets']['speedtest_result'] = $results;
 		write_config("Save speedtest results");
 		export_speedtest_telemetry($results);
 		echo $results;
 	} else {
-		@shell_exec("logger -t speedtest " . escapeshellarg("FAIL timeout or empty response (" . strtoupper($ipver) . ")"));
-		echo json_encode(array("error" => "Speedtest failed or timed out (" . strtoupper($ipver) . ")."));
+		$srv_info = ($attempted_server > 0) ? " server=" . $attempted_server : " server=auto";
+		@shell_exec("logger -t speedtest " . escapeshellarg("FAIL timeout or empty response (" . strtoupper($ipver) . ")" . $srv_info));
+		echo json_encode(array("error" => "Speedtest failed or timed out (" . strtoupper($ipver) . $srv_info . ")."));
 	}
-
 } else {
 	$results = isset($config['widgets']['speedtest_result']) ? $config['widgets']['speedtest_result'] : null;
 	if (($results !== null) && (!is_object(json_decode($results)))) {
@@ -223,10 +255,6 @@ if (isset($_REQUEST['serverid']) && is_numeric($_REQUEST['serverid'])) {
 </table>
 <a id="updspeed" href="#" class="fa fa-refresh" style="display: none;" title="Run Speedtest"></a>
 <a id="Ookla" href="#" target="_blank" style="display: none;" title="View Result on Speedtest.net"> <i class="fa fa-external-link"></i></a>
-
-
-
-
 <script type="text/javascript">
 function format_bytes_mb(bytes) {
 	if (bytes === undefined || bytes === null) return "";
@@ -239,7 +267,7 @@ function update_result(results) {
 		$("#speedtest-ts").html("Last run: " + date.toLocaleString('de-DE'));
 
 		$("#speedtest-ping").html(results.ping.latency.toFixed(2) + " <small>ms</small>");
-		var pingSub = [];
+		var pingSub = new Array();
 		if (results.ping.jitter !== undefined) pingSub.push("Jitter: " + results.ping.jitter.toFixed(2) + " ms");
 		if (results.ping.low !== undefined && results.ping.high !== undefined) {
 			pingSub.push("Low/High: " + results.ping.low.toFixed(2) + " / " + results.ping.high.toFixed(2) + " ms");
@@ -247,7 +275,7 @@ function update_result(results) {
 		$("#speedtest-ping-details").html(pingSub.join("<br>"));
 
 		$("#speedtest-download").html((results.download.bandwidth / 1000000 * 8).toFixed(2) + " <small>Mbps</small>");
-		var dlSub = [];
+		var dlSub = new Array();
 		if (results.download.bytes !== undefined) dlSub.push("Data: " + format_bytes_mb(results.download.bytes));
 		if (results.download.latency && results.download.latency.iqm !== undefined) {
 			var dlLat = "Latency: " + results.download.latency.iqm.toFixed(2) + " ms";
@@ -257,7 +285,7 @@ function update_result(results) {
 		$("#speedtest-download-details").html(dlSub.join("<br>"));
 
 		$("#speedtest-upload").html((results.upload.bandwidth / 1000000 * 8).toFixed(2) + " <small>Mbps</small>");
-		var ulSub = [];
+		var ulSub = new Array();
 		if (results.upload.bytes !== undefined) ulSub.push("Data: " + format_bytes_mb(results.upload.bytes));
 		if (results.upload.latency && results.upload.latency.iqm !== undefined) {
 			var ulLat = "Latency: " + results.upload.latency.iqm.toFixed(2) + " ms";
@@ -279,10 +307,11 @@ function update_result(results) {
 		$("#speedtest-isp").html(results.isp + ipBadge);
 
 		var hostSelect = $('#speedtest-host');
+		var mainCap = results.server.ip_support ? " (" + results.server.ip_support + ")" : "";
 		hostSelect.empty();
 		hostSelect.append($('<option>', {
 			value: results.server.id,
-			text: results.server.name + " - " + results.server.location + " (id: " + results.server.id + ", " + results.ping.latency.toFixed(2) + " ms)"
+			text: results.server.name + " - " + results.server.location + mainCap + " (id: " + results.server.id + ", " + results.ping.latency.toFixed(2) + " ms)"
 		}));
 		hostSelect.append($('<option>', {
 			value: 0,
@@ -298,10 +327,18 @@ function update_result(results) {
 			});
 			$.each(servers, function(i, server) {
 				if (server.server && results.server.id !== server.server.id) {
-					var latency = (server.latency === 99999) ? "Request timed out" : server.latency.toFixed(2) + " ms";
+					var capTag = server.server.ip_support ? " (" + server.server.ip_support + ")" : "";
+					var latency;
+					if (server.latency === 99998) {
+						latency = "No IPv6/IPv4 support";
+					} else if (server.latency === 99999) {
+						latency = "Request timed out";
+					} else {
+						latency = server.latency.toFixed(2) + " ms";
+					}
 					hostSelect.append($('<option>', {
 						value: server.server.id,
-						text: server.server.name + " - " + server.server.location + " (id: " + server.server.id + ", " + latency + ")"
+						text: server.server.name + " - " + server.server.location + capTag + " (id: " + server.server.id + ", " + latency + ")"
 					}));
 				}
 			});
@@ -312,7 +349,7 @@ function update_result(results) {
 		}
 	} else {
 		var errMsg = (results && results.error) ? results.error : "Speedtest failed";
-		$("#speedtest-ts").html('<span style="color: #d9534f;">' + errMsg + '</span>');
+		$("#speedtest-ts").html('<span style="color: #d9534f;"><strong>Error:</strong> ' + errMsg + '</span>');
 		$("#speedtest-ping").html("N/A");
 		$("#speedtest-ping-details").html("&nbsp;");
 		$("#speedtest-download").html("N/A");
@@ -321,13 +358,12 @@ function update_result(results) {
 		$("#speedtest-upload-details").html("&nbsp;");
 		$("#speedtest-packetloss").html("N/A");
 		$("#speedtest-isp").html("N/A");
-		var hostSelect = $('#speedtest-host');
-		hostSelect.empty();
-		hostSelect.append($('<option>', {
-			value: 0,
-			text: 'AUTOSELECT AND REFRESH CLOSEST SERVER LIST'
-		}));
-		hostSelect.val(0);
+		if ($('#speedtest-host option').length === 0) {
+			$('#speedtest-host').append($('<option>', {
+				value: 0,
+				text: 'AUTOSELECT AND REFRESH CLOSEST SERVER LIST'
+			})).val(0);
+		}
 	}
 }
 
